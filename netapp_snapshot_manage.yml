@@ -207,8 +207,19 @@
         - snapshots_to_clean | length > 0
 
     # ------------------------------------------
-    # Summary
+    # Summary - AAP Artifacts
     # ------------------------------------------
+    - name: Publish snapshot results as AAP artifacts
+      ansible.builtin.set_stats:
+        data:
+          snapshot_action: "{{ snapshot_action }}"
+          snapshot_timestamp: "{{ snapshot_timestamp }}"
+          volumes_processed: "{{ target_volumes | map(attribute='name') | list }}"
+          snapshot_name: "{{ snapshot_prefix }}_{{ snapshot_timestamp }}"
+          snapshots_created: "{{ snapshot_create.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | map(attribute='item') | map(attribute='name') | list }}"
+          snapshots_cleaned: "{{ snapshots_to_clean | default([]) | map(attribute='name') | list }}"
+      delegate_to: localhost
+
     - name: Operation summary
       ansible.builtin.debug:
         msg: |
@@ -221,3 +232,4 @@
           {% elif snapshot_action == 'cleanup' %}
           Snapshots evaluated: {{ snapshots_to_clean | default([]) | length }}
           {% endif %}
+          Results available in the Artifacts tab of this job.

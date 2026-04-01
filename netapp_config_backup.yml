@@ -235,33 +235,25 @@
       delegate_to: localhost
 
     # ------------------------------------------
-    # Summary
+    # Summary - AAP Artifacts
     # ------------------------------------------
-    - name: Generate backup manifest
-      ansible.builtin.copy:
-        content: |
-          NetApp ONTAP Configuration Backup
-          ==================================
-          Timestamp: {{ backup_timestamp }}
-          Host: {{ ontap_hostname }}
-          Backup Location: {{ backup_dir }}/{{ backup_timestamp }}/
-
-          Files:
-            - cluster_nodes.json
-            - network_interfaces.json
-            - svms.json
-            - volumes.json
-            - export_policies.json
-            - iscsi_services.json (if iSCSI enabled)
-            - snapshot_policies.json
-            - aggregates.json
-        dest: "{{ backup_dir }}/{{ backup_timestamp }}/MANIFEST.txt"
-        mode: "0644"
+    - name: Publish backup data as AAP artifacts
+      ansible.builtin.set_stats:
+        data:
+          backup_timestamp: "{{ backup_timestamp }}"
+          backup_host: "{{ ontap_hostname }}"
+          cluster_nodes: "{{ cluster_info.ontap_info }}"
+          network_interfaces: "{{ network_info.ontap_info }}"
+          svms: "{{ svm_info.ontap_info }}"
+          volumes: "{{ volume_info.ontap_info }}"
+          export_policies: "{{ export_info.ontap_info }}"
+          iscsi_services: "{{ iscsi_info.ontap_info | default('iSCSI not configured') }}"
+          snapshot_policies: "{{ snapshot_policy_info.ontap_info }}"
+          aggregates: "{{ aggr_info.ontap_info }}"
       delegate_to: localhost
 
     - name: Display backup summary
       ansible.builtin.debug:
         msg: >
-          Backup complete. Files saved to {{ backup_dir }}/{{ backup_timestamp }}/
-          containing cluster, network, SVM, volume, export policy, iSCSI,
-          snapshot policy, and aggregate configurations.
+          Backup complete for {{ ontap_hostname }} at {{ backup_timestamp }}.
+          All configuration data is available in the Artifacts tab of this job.
