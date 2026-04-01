@@ -28,9 +28,13 @@
     target_volume: "{{ survey_target_volume | default('') }}"
     retention_days: "{{ survey_retention_days | default(7) }}"
     snapshot_prefix: "aap_backup"
-    snapshot_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
 
   tasks:
+
+    - name: Set snapshot timestamp
+      ansible.builtin.set_fact:
+        snapshot_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+      delegate_to: localhost
 
     # ------------------------------------------
     # Discover Volumes
