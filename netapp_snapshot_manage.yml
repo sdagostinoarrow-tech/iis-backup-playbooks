@@ -50,12 +50,14 @@
           - storage/volumes
         parameters:
           type: "rw"
+          state: "online"
         fields:
           - name
           - svm.name
           - size
           - space.used
           - snapshot_policy.name
+          - state
       register: volume_list
       delegate_to: localhost
 
