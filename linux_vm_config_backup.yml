@@ -1,0 +1,201 @@
+---
+# Linux VM Configuration Backup
+# ================================
+# Collects key configuration files from Linux VMs
+# running on OpenShift Virtualization and saves them
+# as timestamped backups.
+#
+# Intended to run against the "linux_vms" group.
+
+- name: Linux VMs - Configuration Backup
+  hosts: linux_vms
+  gather_facts: true
+
+  vars:
+    backup_dir: "/tmp/linux-vm-backups"
+    backup_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+
+    # Directories and files to back up
+    backup_targets:
+      - /etc/hostname
+      - /etc/hosts
+      - /etc/resolv.conf
+      - /etc/fstab
+      - /etc/ssh/sshd_config
+      - /etc/sysctl.conf
+      - /etc/security/limits.conf
+      - /etc/crontab
+      - /etc/NetworkManager/system-connections
+      - /etc/firewalld
+      - /etc/yum.repos.d
+      - /etc/dnf/dnf.conf
+      - /etc/sudoers
+      - /etc/sudoers.d
+
+    # Optional: application configs to include
+    app_config_paths: "{{ survey_app_configs | default([]) }}"
+
+  tasks:
+
+    # ------------------------------------------
+    # Setup
+    # ------------------------------------------
+    - name: Create host backup directory on controller
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # System Info
+    # ------------------------------------------
+    - name: Capture system information
+      ansible.builtin.copy:
+        content: |
+          Hostname: {{ ansible_hostname }}
+          FQDN: {{ ansible_fqdn }}
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Kernel: {{ ansible_kernel }}
+          Architecture: {{ ansible_architecture }}
+          CPUs: {{ ansible_processor_vcpus }}
+          Memory: {{ ansible_memtotal_mb }} MB
+          IP Addresses:
+          {% for iface in ansible_interfaces %}
+            {{ iface }}: {{ hostvars[inventory_hostname]['ansible_' + iface | replace('-','_')]['ipv4']['address'] | default('N/A') }}
+          {% endfor %}
+          Backup Timestamp: {{ backup_timestamp }}
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}/system_info.txt"
+        mode: "0644"
+      delegate_to: localhost
+      ignore_errors: true
+
+    # ------------------------------------------
+    # Package List
+    # ------------------------------------------
+    - name: Capture installed packages (RPM-based)
+      ansible.builtin.shell: rpm -qa --queryformat '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort
+      register: package_list
+      changed_when: false
+      when: ansible_pkg_mgr in ['dnf', 'yum']
+
+    - name: Capture installed packages (Debian-based)
+      ansible.builtin.shell: dpkg -l | grep ^ii | awk '{print $2 " " $3}'
+      register: package_list_deb
+      changed_when: false
+      when: ansible_pkg_mgr == 'apt'
+
+    - name: Save package list
+      ansible.builtin.copy:
+        content: "{{ (package_list.stdout | default('')) or (package_list_deb.stdout | default('')) }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}/installed_packages.txt"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # Running Services
+    # ------------------------------------------
+    - name: Capture enabled services
+      ansible.builtin.shell: systemctl list-unit-files --type=service --state=enabled --no-pager
+      register: enabled_services
+      changed_when: false
+
+    - name: Save enabled services list
+      ansible.builtin.copy:
+        content: "{{ enabled_services.stdout }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}/enabled_services.txt"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # Configuration Files
+    # ------------------------------------------
+    - name: Check which backup targets exist
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: target_check
+      loop: "{{ backup_targets }}"
+
+    - name: Archive existing config targets
+      community.general.archive:
+        path: "{{ item.item }}"
+        dest: "/tmp/config_backup_{{ inventory_hostname }}.tar.gz"
+        format: gz
+        mode: "0644"
+      loop: "{{ target_check.results }}"
+      when: item.stat.exists
+      register: archive_result
+      ignore_errors: true
+
+    - name: Create config archive from target files
+      ansible.builtin.shell: |
+        tar czf /tmp/config_backup_{{ inventory_hostname }}.tar.gz \
+        {% for item in target_check.results %}
+        {% if item.stat.exists %}
+        {{ item.item }} \
+        {% endif %}
+        {% endfor %}
+        2>/dev/null || true
+      changed_when: false
+
+    - name: Fetch config archive to controller
+      ansible.builtin.fetch:
+        src: "/tmp/config_backup_{{ inventory_hostname }}.tar.gz"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}/configs.tar.gz"
+        flat: true
+
+    - name: Clean up remote temp file
+      ansible.builtin.file:
+        path: "/tmp/config_backup_{{ inventory_hostname }}.tar.gz"
+        state: absent
+
+    # ------------------------------------------
+    # Application Configs (optional)
+    # ------------------------------------------
+    - name: Archive application configs
+      ansible.builtin.shell: |
+        tar czf /tmp/app_config_backup_{{ inventory_hostname }}.tar.gz \
+        {% for path in app_config_paths %}
+        {{ path }} \
+        {% endfor %}
+        2>/dev/null || true
+      changed_when: false
+      when: app_config_paths | length > 0
+
+    - name: Fetch application config archive
+      ansible.builtin.fetch:
+        src: "/tmp/app_config_backup_{{ inventory_hostname }}.tar.gz"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}/app_configs.tar.gz"
+        flat: true
+      when: app_config_paths | length > 0
+
+    # ------------------------------------------
+    # Summary
+    # ------------------------------------------
+    - name: Generate host backup manifest
+      ansible.builtin.copy:
+        content: |
+          Linux VM Configuration Backup
+          ==============================
+          Host: {{ inventory_hostname }} ({{ ansible_host }})
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Timestamp: {{ backup_timestamp }}
+          Backup Location: {{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}/
+
+          Files:
+            - system_info.txt
+            - installed_packages.txt
+            - enabled_services.txt
+            - configs.tar.gz (system configuration files)
+          {% if app_config_paths | length > 0 %}
+            - app_configs.tar.gz (application configuration files)
+          {% endif %}
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}/MANIFEST.txt"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: Display backup summary
+      ansible.builtin.debug:
+        msg: >
+          Backup complete for {{ inventory_hostname }}.
+          Files saved to {{ backup_dir }}/{{ backup_timestamp }}/{{ inventory_hostname }}/

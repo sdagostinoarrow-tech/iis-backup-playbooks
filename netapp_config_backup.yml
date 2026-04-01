@@ -1,0 +1,262 @@
+---
+# NetApp ONTAP Configuration Backup
+# ===================================
+# Exports cluster and SVM configuration from NetApp ONTAP
+# and saves it as a timestamped backup file.
+#
+# Intended to run against the "netapp" group in the IIS Backup Targets inventory.
+# Requires the "NetApp ONTAP - FAS8700" credential in AAP.
+
+- name: NetApp ONTAP - Configuration Backup
+  hosts: netapp
+  gather_facts: false
+
+  vars:
+    # NetApp connection vars - populated from AAP credential + inventory
+    ontap_hostname: "{{ ansible_host }}"
+    ontap_username: "{{ ansible_user | default('admin') }}"
+    ontap_password: "{{ ansible_password }}"
+    ontap_https: true
+    ontap_validate_certs: false
+
+    # Backup settings
+    backup_dir: "/tmp/netapp-backups"
+    backup_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+
+  tasks:
+
+    # ------------------------------------------
+    # Setup
+    # ------------------------------------------
+    - name: Create backup directory
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ backup_timestamp }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # Cluster Info
+    # ------------------------------------------
+    - name: Gather cluster identity
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - cluster/nodes
+        fields:
+          - "*"
+      register: cluster_info
+      delegate_to: localhost
+
+    - name: Save cluster info
+      ansible.builtin.copy:
+        content: "{{ cluster_info.ontap_info | to_nice_json }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/cluster_nodes.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # Network Configuration
+    # ------------------------------------------
+    - name: Gather network interface configuration
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - network/ip/interfaces
+        fields:
+          - "*"
+      register: network_info
+      delegate_to: localhost
+
+    - name: Save network configuration
+      ansible.builtin.copy:
+        content: "{{ network_info.ontap_info | to_nice_json }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/network_interfaces.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # SVM Configuration
+    # ------------------------------------------
+    - name: Gather SVM configuration
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - svm/svms
+        fields:
+          - "*"
+      register: svm_info
+      delegate_to: localhost
+
+    - name: Save SVM configuration
+      ansible.builtin.copy:
+        content: "{{ svm_info.ontap_info | to_nice_json }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/svms.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # Volume Configuration
+    # ------------------------------------------
+    - name: Gather volume configuration
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - storage/volumes
+        fields:
+          - "*"
+      register: volume_info
+      delegate_to: localhost
+
+    - name: Save volume configuration
+      ansible.builtin.copy:
+        content: "{{ volume_info.ontap_info | to_nice_json }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/volumes.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # Export Policies
+    # ------------------------------------------
+    - name: Gather export policies
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - protocols/nfs/export-policies
+        fields:
+          - "*"
+      register: export_info
+      delegate_to: localhost
+
+    - name: Save export policies
+      ansible.builtin.copy:
+        content: "{{ export_info.ontap_info | to_nice_json }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/export_policies.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # iSCSI Configuration
+    # ------------------------------------------
+    - name: Gather iSCSI configuration
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - protocols/san/iscsi/services
+        fields:
+          - "*"
+      register: iscsi_info
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: Save iSCSI configuration
+      ansible.builtin.copy:
+        content: "{{ iscsi_info.ontap_info | to_nice_json }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/iscsi_services.json"
+        mode: "0644"
+      delegate_to: localhost
+      when: iscsi_info is succeeded
+
+    # ------------------------------------------
+    # Snapshot Policies
+    # ------------------------------------------
+    - name: Gather snapshot policies
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - storage/snapshot-policies
+        fields:
+          - "*"
+      register: snapshot_policy_info
+      delegate_to: localhost
+
+    - name: Save snapshot policies
+      ansible.builtin.copy:
+        content: "{{ snapshot_policy_info.ontap_info | to_nice_json }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/snapshot_policies.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # Aggregate Info
+    # ------------------------------------------
+    - name: Gather aggregate information
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - storage/aggregates
+        fields:
+          - "*"
+      register: aggr_info
+      delegate_to: localhost
+
+    - name: Save aggregate information
+      ansible.builtin.copy:
+        content: "{{ aggr_info.ontap_info | to_nice_json }}"
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/aggregates.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    # ------------------------------------------
+    # Summary
+    # ------------------------------------------
+    - name: Generate backup manifest
+      ansible.builtin.copy:
+        content: |
+          NetApp ONTAP Configuration Backup
+          ==================================
+          Timestamp: {{ backup_timestamp }}
+          Host: {{ ontap_hostname }}
+          Backup Location: {{ backup_dir }}/{{ backup_timestamp }}/
+
+          Files:
+            - cluster_nodes.json
+            - network_interfaces.json
+            - svms.json
+            - volumes.json
+            - export_policies.json
+            - iscsi_services.json (if iSCSI enabled)
+            - snapshot_policies.json
+            - aggregates.json
+        dest: "{{ backup_dir }}/{{ backup_timestamp }}/MANIFEST.txt"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: Display backup summary
+      ansible.builtin.debug:
+        msg: >
+          Backup complete. Files saved to {{ backup_dir }}/{{ backup_timestamp }}/
+          containing cluster, network, SVM, volume, export policy, iSCSI,
+          snapshot policy, and aggregate configurations.

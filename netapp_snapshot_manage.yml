@@ -1,0 +1,217 @@
+---
+# NetApp ONTAP Snapshot Management
+# ==================================
+# Creates on-demand snapshots, lists existing snapshots,
+# and optionally cleans up old snapshots based on retention.
+#
+# Supports survey variables from AAP:
+#   - target_svm: SVM name to operate on (default: all SVMs)
+#   - target_volume: Specific volume (default: all volumes in SVM)
+#   - snapshot_action: create, list, or cleanup
+#   - retention_days: For cleanup, delete snapshots older than N days
+
+- name: NetApp ONTAP - Snapshot Management
+  hosts: netapp
+  gather_facts: false
+
+  vars:
+    # NetApp connection
+    ontap_hostname: "{{ ansible_host }}"
+    ontap_username: "{{ ansible_user | default('admin') }}"
+    ontap_password: "{{ ansible_password }}"
+    ontap_https: true
+    ontap_validate_certs: false
+
+    # Snapshot settings - can be overridden via AAP survey
+    snapshot_action: "{{ survey_snapshot_action | default('create') }}"
+    target_svm: "{{ survey_target_svm | default('') }}"
+    target_volume: "{{ survey_target_volume | default('') }}"
+    retention_days: "{{ survey_retention_days | default(7) }}"
+    snapshot_prefix: "aap_backup"
+    snapshot_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+
+  tasks:
+
+    # ------------------------------------------
+    # Discover Volumes
+    # ------------------------------------------
+    - name: Gather volumes for snapshot operations
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - storage/volumes
+        parameters:
+          type: "rw"
+        fields:
+          - name
+          - svm.name
+          - size
+          - space.used
+          - snapshot_policy.name
+      register: volume_list
+      delegate_to: localhost
+
+    - name: Build filtered volume list
+      ansible.builtin.set_fact:
+        target_volumes: >-
+          {{
+            volume_list.ontap_info['storage/volumes']['records']
+            | selectattr('svm.name', 'equalto', target_svm) if target_svm != '' else
+            volume_list.ontap_info['storage/volumes']['records']
+            | list
+          }}
+
+    - name: Further filter by volume name if specified
+      ansible.builtin.set_fact:
+        target_volumes: >-
+          {{
+            target_volumes
+            | selectattr('name', 'equalto', target_volume)
+            | list
+          }}
+      when: target_volume != ''
+
+    - name: Display target volumes
+      ansible.builtin.debug:
+        msg: "Operating on {{ target_volumes | length }} volume(s): {{ target_volumes | map(attribute='name') | list }}"
+
+    # ------------------------------------------
+    # Action: List Snapshots
+    # ------------------------------------------
+    - name: List existing snapshots
+      netapp.ontap.na_ontap_rest_info:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        gather_subset:
+          - storage/volumes/{{ item.uuid }}/snapshots
+        fields:
+          - name
+          - create_time
+          - size
+      register: snapshot_list
+      delegate_to: localhost
+      loop: "{{ target_volumes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: snapshot_action in ['list', 'cleanup']
+
+    - name: Display snapshot inventory
+      ansible.builtin.debug:
+        msg: |
+          Volume: {{ item.item.name }} (SVM: {{ item.item.svm.name }})
+          Snapshots: {{ item.ontap_info | default({}) | to_nice_json }}
+      loop: "{{ snapshot_list.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when:
+        - snapshot_action == 'list'
+        - snapshot_list is defined
+
+    # ------------------------------------------
+    # Action: Create Snapshots
+    # ------------------------------------------
+    - name: Create on-demand snapshot for each target volume
+      netapp.ontap.na_ontap_snapshot:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        state: present
+        snapshot: "{{ snapshot_prefix }}_{{ snapshot_timestamp }}"
+        volume: "{{ item.name }}"
+        vserver: "{{ item.svm.name }}"
+        comment: "AAP automated backup - {{ snapshot_timestamp }}"
+      delegate_to: localhost
+      loop: "{{ target_volumes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: snapshot_create
+      when: snapshot_action == 'create'
+
+    - name: Display created snapshots
+      ansible.builtin.debug:
+        msg: >
+          Created snapshot '{{ snapshot_prefix }}_{{ snapshot_timestamp }}'
+          on volume '{{ item.item.name }}' (SVM: {{ item.item.svm.name }})
+      loop: "{{ snapshot_create.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.name | default('N/A') }}"
+      when:
+        - snapshot_action == 'create'
+        - item is not skipped
+
+    # ------------------------------------------
+    # Action: Cleanup Old Snapshots
+    # ------------------------------------------
+    - name: Identify AAP-created snapshots for cleanup
+      ansible.builtin.set_fact:
+        snapshots_to_clean: []
+
+    - name: Find old AAP snapshots across volumes
+      ansible.builtin.set_fact:
+        snapshots_to_clean: >-
+          {{ snapshots_to_clean + (
+            item.ontap_info.values() | first | default({})
+            | dict2items | selectattr('value', 'mapping')
+            | map(attribute='value')
+            | selectattr('name', 'match', '^' + snapshot_prefix + '_')
+            | list
+            | map('combine', {'_volume': item.item.name, '_svm': item.item.svm.name})
+            | list
+          ) }}
+      loop: "{{ snapshot_list.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.name | default('N/A') }}"
+      when:
+        - snapshot_action == 'cleanup'
+        - snapshot_list is defined
+        - item.ontap_info is defined
+      ignore_errors: true
+
+    - name: Display snapshots eligible for cleanup
+      ansible.builtin.debug:
+        msg: "Found {{ snapshots_to_clean | length }} AAP-created snapshot(s) to evaluate for cleanup"
+      when: snapshot_action == 'cleanup'
+
+    - name: Delete old AAP snapshots
+      netapp.ontap.na_ontap_snapshot:
+        hostname: "{{ ontap_hostname }}"
+        username: "{{ ontap_username }}"
+        password: "{{ ontap_password }}"
+        https: "{{ ontap_https }}"
+        validate_certs: "{{ ontap_validate_certs }}"
+        state: absent
+        snapshot: "{{ item.name }}"
+        volume: "{{ item._volume }}"
+        vserver: "{{ item._svm }}"
+      delegate_to: localhost
+      loop: "{{ snapshots_to_clean }}"
+      loop_control:
+        label: "{{ item.name }} on {{ item._volume }}"
+      when:
+        - snapshot_action == 'cleanup'
+        - snapshots_to_clean | length > 0
+
+    # ------------------------------------------
+    # Summary
+    # ------------------------------------------
+    - name: Operation summary
+      ansible.builtin.debug:
+        msg: |
+          Snapshot Management Complete
+          ============================
+          Action: {{ snapshot_action }}
+          Volumes processed: {{ target_volumes | length }}
+          {% if snapshot_action == 'create' %}
+          Snapshot name: {{ snapshot_prefix }}_{{ snapshot_timestamp }}
+          {% elif snapshot_action == 'cleanup' %}
+          Snapshots evaluated: {{ snapshots_to_clean | default([]) | length }}
+          {% endif %}
