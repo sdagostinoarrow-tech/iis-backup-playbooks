@@ -1,0 +1,194 @@
+---
+# OpenShift Virtualization - VM Configuration Backup
+# =====================================================
+# Discovers all VMs in OpenShift Virtualization and backs up
+# their full specifications including CPU, memory, disks,
+# network interfaces, and cloud-init configuration.
+#
+# Publishes results as AAP artifacts for in-UI viewing.
+#
+# Requires: kubernetes.core, kubevirt.core collections
+# Credential: OpenShift API token (Machine or OpenShift credential)
+
+- name: OpenShift Virtualization - VM Config Backup
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    # OpenShift connection - override via AAP credential or extra vars
+    k8s_host: "{{ lookup('env', 'K8S_AUTH_HOST') | default(ocp_api_url, true) }}"
+    k8s_token: "{{ lookup('env', 'K8S_AUTH_API_KEY') | default(ocp_api_token, true) }}"
+    k8s_validate_certs: "{{ lookup('env', 'K8S_AUTH_VERIFY_SSL') | default(false, true) }}"
+
+    # Target namespace - empty string means all namespaces
+    target_namespace: "{{ survey_namespace | default('') }}"
+
+    backup_timestamp: ""
+
+  tasks:
+
+    # ------------------------------------------
+    # Setup
+    # ------------------------------------------
+    - name: Set backup timestamp
+      ansible.builtin.set_fact:
+        backup_timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+
+    # ------------------------------------------
+    # Discover VMs
+    # ------------------------------------------
+    - name: Get all VirtualMachines (all namespaces)
+      kubernetes.core.k8s_info:
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        host: "{{ k8s_host }}"
+        api_key: "{{ k8s_token }}"
+        validate_certs: "{{ k8s_validate_certs }}"
+      register: all_vms
+      when: target_namespace == ''
+
+    - name: Get VirtualMachines (specific namespace)
+      kubernetes.core.k8s_info:
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        namespace: "{{ target_namespace }}"
+        host: "{{ k8s_host }}"
+        api_key: "{{ k8s_token }}"
+        validate_certs: "{{ k8s_validate_certs }}"
+      register: ns_vms
+      when: target_namespace != ''
+
+    - name: Consolidate VM list
+      ansible.builtin.set_fact:
+        vm_list: "{{ (all_vms.resources | default([])) + (ns_vms.resources | default([])) }}"
+
+    - name: Display discovered VMs
+      ansible.builtin.debug:
+        msg: "Found {{ vm_list | length }} VirtualMachine(s) across {{ vm_list | map(attribute='metadata.namespace') | unique | list | length }} namespace(s)"
+
+    # ------------------------------------------
+    # Extract VM Configurations
+    # ------------------------------------------
+    - name: Build VM configuration summaries
+      ansible.builtin.set_fact:
+        vm_configs: "{{ vm_configs | default([]) + [vm_summary] }}"
+      vars:
+        vm_spec: "{{ item.spec.template.spec }}"
+        vm_summary:
+          name: "{{ item.metadata.name }}"
+          namespace: "{{ item.metadata.namespace }}"
+          running: "{{ item.spec.running | default(item.spec.runStrategy | default('N/A')) }}"
+          created: "{{ item.metadata.creationTimestamp }}"
+          labels: "{{ item.metadata.labels | default({}) }}"
+          cpu:
+            cores: "{{ vm_spec.domain.cpu.cores | default('N/A') }}"
+            sockets: "{{ vm_spec.domain.cpu.sockets | default(1) }}"
+            threads: "{{ vm_spec.domain.cpu.threads | default(1) }}"
+            model: "{{ vm_spec.domain.cpu.model | default('host-model') }}"
+          memory:
+            guest: "{{ vm_spec.domain.memory.guest | default('N/A') }}"
+            hugepages: "{{ vm_spec.domain.memory.hugepages | default('none') }}"
+          disks: >-
+            {{
+              vm_spec.domain.devices.disks | default([]) | map('combine', {})
+              | map(attribute='name') | list
+            }}
+          disk_details: "{{ vm_spec.domain.devices.disks | default([]) }}"
+          volumes: "{{ vm_spec.volumes | default([]) }}"
+          interfaces: "{{ vm_spec.domain.devices.interfaces | default([]) }}"
+          networks: "{{ vm_spec.networks | default([]) }}"
+          node_selector: "{{ vm_spec.nodeSelector | default({}) }}"
+          tolerations: "{{ vm_spec.tolerations | default([]) }}"
+          data_volume_templates: "{{ item.spec.dataVolumeTemplates | default([]) }}"
+      loop: "{{ vm_list }}"
+      loop_control:
+        label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"
+
+    # ------------------------------------------
+    # Get VMI Status (running instances)
+    # ------------------------------------------
+    - name: Get all VirtualMachineInstances
+      kubernetes.core.k8s_info:
+        api_version: kubevirt.io/v1
+        kind: VirtualMachineInstance
+        host: "{{ k8s_host }}"
+        api_key: "{{ k8s_token }}"
+        validate_certs: "{{ k8s_validate_certs }}"
+      register: all_vmis
+
+    - name: Build VMI status map
+      ansible.builtin.set_fact:
+        vmi_status: >-
+          {{
+            vmi_status | default({}) | combine({
+              (item.metadata.namespace + '/' + item.metadata.name): {
+                'phase': item.status.phase | default('Unknown'),
+                'node': item.status.nodeName | default('N/A'),
+                'ip_addresses': item.status.interfaces | default([]) | map(attribute='ipAddress') | select('defined') | list,
+                'guest_os': item.status.guestOSInfo | default({})
+              }
+            })
+          }}
+      loop: "{{ all_vmis.resources | default([]) }}"
+      loop_control:
+        label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"
+
+    # ------------------------------------------
+    # Enrich VM configs with runtime status
+    # ------------------------------------------
+    - name: Add runtime status to VM configs
+      ansible.builtin.set_fact:
+        vm_configs_enriched: >-
+          {{
+            vm_configs_enriched | default([]) + [
+              item | combine({
+                'runtime': vmi_status[item.namespace + '/' + item.name] | default({
+                  'phase': 'Stopped',
+                  'node': 'N/A',
+                  'ip_addresses': [],
+                  'guest_os': {}
+                })
+              })
+            ]
+          }}
+      loop: "{{ vm_configs }}"
+      loop_control:
+        label: "{{ item.namespace }}/{{ item.name }}"
+
+    # ------------------------------------------
+    # Summary by Namespace
+    # ------------------------------------------
+    - name: Build namespace summary
+      ansible.builtin.set_fact:
+        namespace_summary: >-
+          {{
+            namespace_summary | default({}) | combine({
+              item: {
+                'total_vms': vm_configs_enriched | selectattr('namespace', 'equalto', item) | list | length,
+                'running': vm_configs_enriched | selectattr('namespace', 'equalto', item) | selectattr('runtime.phase', 'equalto', 'Running') | list | length,
+                'stopped': vm_configs_enriched | selectattr('namespace', 'equalto', item) | rejectattr('runtime.phase', 'equalto', 'Running') | list | length,
+                'vms': vm_configs_enriched | selectattr('namespace', 'equalto', item) | map(attribute='name') | list
+              }
+            })
+          }}
+      loop: "{{ vm_configs_enriched | map(attribute='namespace') | unique | list }}"
+
+    # ------------------------------------------
+    # Publish as AAP Artifacts
+    # ------------------------------------------
+    - name: Publish VM backup data as AAP artifacts
+      ansible.builtin.set_stats:
+        data:
+          backup_timestamp: "{{ backup_timestamp }}"
+          total_vms: "{{ vm_configs_enriched | length }}"
+          namespaces: "{{ namespace_summary }}"
+          vm_configurations: "{{ vm_configs_enriched }}"
+
+    - name: Display backup summary
+      ansible.builtin.debug:
+        msg: >
+          VM Config Backup complete at {{ backup_timestamp }}.
+          Backed up {{ vm_configs_enriched | length }} VM(s) across
+          {{ namespace_summary | length }} namespace(s).
+          Full configuration data is available in the Artifacts tab.
